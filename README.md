@@ -1,7 +1,6 @@
+# Assignment 1
 Name:   Giorgos Papasideris <br>
 AM:     csd5219
-
-# Assignment 1
 
 ### Overall description
 This program solves the **N-Queens** problem in parallel using **pthreads**.
