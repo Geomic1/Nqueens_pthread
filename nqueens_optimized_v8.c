@@ -5,15 +5,29 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define MAX_N 15
-#define BASE_TASKS_PER_THREAD 128u
-#define MIN_TASKS 128u
-#define MAX_SPLIT_DEPTH 7u
-#define SERIAL_CUTOFF_N 11
-
-static uint32_t g_sort_mask;
-static uint8_t g_popcount_table[1u << MAX_N];
+#ifndef NQ_BASE_TASKS_PER_THREAD
+#define NQ_BASE_TASKS_PER_THREAD 128u
+#endif
+#ifndef NQ_MIN_TASKS
+#define NQ_MIN_TASKS 128u
+#endif
+#ifndef NQ_MAX_SPLIT_DEPTH
+#define NQ_MAX_SPLIT_DEPTH 7u
+#endif
+#ifndef NQ_SERIAL_CUTOFF_N
+#define NQ_SERIAL_CUTOFF_N 11
+#endif
+#ifndef NQ_CHUNK_SIZE
+#define NQ_CHUNK_SIZE 2u
+#endif
+#ifndef NQ_MANUAL_STACK_SWITCH
+#define NQ_MANUAL_STACK_SWITCH 8u
+#endif
+#define NQ_PRIORITY_BUCKETS 256u
+#define NQ_POPCOUNT_TABLE_SIZE (1u << MAX_N)
 
 typedef struct {
     uint32_t cols;
@@ -35,26 +49,21 @@ typedef struct {
     uint32_t mask;
     atomic_uint *next_index;
     uint32_t chunk_size;
-    uint32_t reserved;
+    uint32_t n;
     uint64_t local_count;
     char pad[24];
 } worker_ctx_t;
 
 _Static_assert(sizeof(worker_ctx_t) == 64, "worker_ctx_t must remain cache-line sized");
 
+static uint8_t g_popcount15[NQ_POPCOUNT_TABLE_SIZE];
+
 static inline uint32_t lsb_u32(uint32_t x) {
     return x & (uint32_t)(-((int32_t)x));
 }
 
 static inline uint32_t popcount_u32(uint32_t x) {
-    return g_popcount_table[x];
-}
-
-static void init_popcount_table(void) {
-    g_popcount_table[0] = 0;
-    for (uint32_t i = 1; i < (1u << MAX_N); ++i) {
-        g_popcount_table[i] = (uint8_t)(g_popcount_table[i >> 1] + (uint8_t)(i & 1u));
-    }
+    return (uint32_t)g_popcount15[x & ((1u << MAX_N) - 1u)];
 }
 
 static inline uint32_t available_positions(uint32_t cols, uint32_t diag_left, uint32_t diag_right,
@@ -62,10 +71,17 @@ static inline uint32_t available_positions(uint32_t cols, uint32_t diag_left, ui
     return mask & ~(cols | diag_left | diag_right);
 }
 
-static inline uint64_t solve_row(uint32_t cols, uint32_t diag_left, uint32_t diag_right,
-                                 uint32_t mask, uint32_t rows_left) {
+static void init_popcount_table(void) {
+    g_popcount15[0] = 0;
+    for (uint32_t i = 1; i < NQ_POPCOUNT_TABLE_SIZE; ++i) {
+        g_popcount15[i] = (uint8_t)(g_popcount15[i >> 1] + (i & 1u));
+    }
+}
+
+static inline uint64_t solve_row_recursive_base(uint32_t cols, uint32_t diag_left, uint32_t diag_right,
+                                                uint32_t mask, uint32_t rows_left) {
     if (rows_left == 0u) {
-        return 1;
+        return 1u;
     }
 
     uint32_t available = available_positions(cols, diag_left, diag_right, mask);
@@ -91,14 +107,15 @@ static inline uint64_t solve_row(uint32_t cols, uint32_t diag_left, uint32_t dia
         while (available) {
             uint32_t bit1 = lsb_u32(available);
             available ^= bit1;
+
             uint32_t cols1 = cols | bit1;
             uint32_t diag_left1 = (diag_left | bit1) << 1;
             uint32_t diag_right1 = (diag_right | bit1) >> 1;
-            uint32_t available2 = available_positions(cols1, diag_left1, diag_right1, mask);
+            uint32_t available1 = available_positions(cols1, diag_left1, diag_right1, mask);
 
-            while (available2) {
-                uint32_t bit2 = lsb_u32(available2);
-                available2 ^= bit2;
+            while (available1) {
+                uint32_t bit2 = lsb_u32(available1);
+                available1 ^= bit2;
                 uint32_t cols2 = cols1 | bit2;
                 uint32_t diag_left2 = (diag_left1 | bit2) << 1;
                 uint32_t diag_right2 = (diag_right1 | bit2) >> 1;
@@ -112,7 +129,66 @@ static inline uint64_t solve_row(uint32_t cols, uint32_t diag_left, uint32_t dia
     while (available) {
         uint32_t bit = lsb_u32(available);
         available ^= bit;
-        count += solve_row(cols | bit, (diag_left | bit) << 1, (diag_right | bit) >> 1, mask, rows_left - 1u);
+        count += solve_row_recursive_base(cols | bit, (diag_left | bit) << 1, (diag_right | bit) >> 1, mask, rows_left - 1u);
+    }
+
+    return count;
+}
+
+static inline uint64_t solve_row(uint32_t cols, uint32_t diag_left, uint32_t diag_right,
+                                 uint32_t mask, uint32_t rows_left) {
+    if (rows_left <= NQ_MANUAL_STACK_SWITCH) {
+        return solve_row_recursive_base(cols, diag_left, diag_right, mask, rows_left);
+    }
+
+    uint32_t cols_stack[MAX_N + 1u];
+    uint32_t diag_left_stack[MAX_N + 1u];
+    uint32_t diag_right_stack[MAX_N + 1u];
+    uint32_t avail_stack[MAX_N + 1u];
+    uint32_t rows_left_stack[MAX_N + 1u];
+
+    int sp = 0;
+    cols_stack[0] = cols;
+    diag_left_stack[0] = diag_left;
+    diag_right_stack[0] = diag_right;
+    rows_left_stack[0] = rows_left;
+    avail_stack[0] = available_positions(cols, diag_left, diag_right, mask);
+
+    uint64_t count = 0;
+
+    while (sp >= 0) {
+        uint32_t remaining = rows_left_stack[sp];
+        if (remaining <= NQ_MANUAL_STACK_SWITCH) {
+            count += solve_row_recursive_base(cols_stack[sp], diag_left_stack[sp], diag_right_stack[sp], mask, remaining);
+            --sp;
+            continue;
+        }
+
+        uint32_t available = avail_stack[sp];
+        if (available == 0u) {
+            --sp;
+            continue;
+        }
+
+        uint32_t bit = lsb_u32(available);
+        avail_stack[sp] = available ^ bit;
+
+        uint32_t next_cols = cols_stack[sp] | bit;
+        uint32_t next_diag_left = (diag_left_stack[sp] | bit) << 1;
+        uint32_t next_diag_right = (diag_right_stack[sp] | bit) >> 1;
+        uint32_t next_rows_left = remaining - 1u;
+
+        if (next_rows_left <= NQ_MANUAL_STACK_SWITCH) {
+            count += solve_row_recursive_base(next_cols, next_diag_left, next_diag_right, mask, next_rows_left);
+            continue;
+        }
+
+        ++sp;
+        cols_stack[sp] = next_cols;
+        diag_left_stack[sp] = next_diag_left;
+        diag_right_stack[sp] = next_diag_right;
+        rows_left_stack[sp] = next_rows_left;
+        avail_stack[sp] = available_positions(next_cols, next_diag_left, next_diag_right, mask);
     }
 
     return count;
@@ -159,10 +235,24 @@ static void task_array_reserve(task_array_t *arr, size_t new_capacity) {
 
 static inline void task_array_push(task_array_t *arr, task_t task) {
     if (arr->size == arr->capacity) {
-        size_t new_capacity = arr->capacity ? arr->capacity * 2 : 128u;
+        size_t new_capacity = arr->capacity ? arr->capacity * 2u : 128u;
         task_array_reserve(arr, new_capacity);
     }
     arr->data[arr->size++] = task;
+}
+
+static inline uint32_t task_available(const task_t *task, uint32_t mask) {
+    return available_positions(task->cols, task->diag_left, task->diag_right, mask);
+}
+
+static inline uint32_t task_branch_count(const task_t *task, uint32_t mask) {
+    return popcount_u32(task_available(task, mask));
+}
+
+static inline uint32_t task_priority(const task_t *task, uint32_t mask) {
+    uint32_t depth_score = (uint32_t)(MAX_N - task->row) & 0x0fu;
+    uint32_t branch_score = task_branch_count(task, mask) & 0x0fu;
+    return (depth_score << 4) | branch_score;
 }
 
 static void seed_root_tasks(task_array_t *tasks, int n, uint32_t mask) {
@@ -212,31 +302,22 @@ static void seed_root_tasks(task_array_t *tasks, int n, uint32_t mask) {
     }
 }
 
-static inline uint32_t task_available(const task_t *task, uint32_t mask) {
-    return available_positions(task->cols, task->diag_left, task->diag_right, mask);
-}
-
-static inline uint32_t task_priority(const task_t *task, uint32_t mask) {
-    uint32_t branch_count = popcount_u32(task_available(task, mask));
-    return ((uint32_t)(MAX_N - task->row) << 8) | branch_count;
-}
-
 static size_t pick_expand_candidate(const task_array_t *tasks, uint32_t mask) {
     size_t best_index = SIZE_MAX;
     uint32_t best_priority = 0;
 
     for (size_t i = 0; i < tasks->size; ++i) {
         const task_t *task = &tasks->data[i];
-        if (task->row >= MAX_SPLIT_DEPTH || task->cols == mask) {
+        if (task->row >= NQ_MAX_SPLIT_DEPTH || task->cols == mask) {
             continue;
         }
 
         uint32_t available = task_available(task, mask);
-        if ((available & (available - 1u)) == 0) {
+        if ((available & (available - 1u)) == 0u) {
             continue;
         }
 
-        uint32_t priority = ((uint32_t)(MAX_N - task->row) << 8) | popcount_u32(available);
+        uint32_t priority = task_priority(task, mask);
         if (best_index == SIZE_MAX || priority > best_priority) {
             best_index = i;
             best_priority = priority;
@@ -246,24 +327,38 @@ static size_t pick_expand_candidate(const task_array_t *tasks, uint32_t mask) {
     return best_index;
 }
 
-static int compare_tasks_desc(const void *lhs, const void *rhs) {
-    uint32_t mask = g_sort_mask;
-    const task_t *a = (const task_t *)lhs;
-    const task_t *b = (const task_t *)rhs;
-    uint32_t pa = task_priority(a, mask);
-    uint32_t pb = task_priority(b, mask);
-    if (pa < pb) {
-        return 1;
-    }
-    if (pa > pb) {
-        return -1;
-    }
-    return 0;
-}
-
 static void sort_tasks(task_array_t *tasks, uint32_t mask) {
-    g_sort_mask = mask;
-    qsort(tasks->data, tasks->size, sizeof(tasks->data[0]), compare_tasks_desc);
+    if (tasks->size < 2u) {
+        return;
+    }
+
+    size_t counts[NQ_PRIORITY_BUCKETS];
+    size_t offsets[NQ_PRIORITY_BUCKETS];
+    memset(counts, 0, sizeof(counts));
+
+    for (size_t i = 0; i < tasks->size; ++i) {
+        ++counts[task_priority(&tasks->data[i], mask)];
+    }
+
+    size_t cursor = 0;
+    for (int prio = (int)NQ_PRIORITY_BUCKETS - 1; prio >= 0; --prio) {
+        offsets[prio] = cursor;
+        cursor += counts[prio];
+    }
+
+    task_t *tmp = malloc(tasks->size * sizeof(*tmp));
+    if (tmp == NULL) {
+        fprintf(stderr, "Task allocation failed\n");
+        exit(EXIT_FAILURE);
+    }
+
+    for (size_t i = 0; i < tasks->size; ++i) {
+        uint32_t prio = task_priority(&tasks->data[i], mask);
+        tmp[offsets[prio]++] = tasks->data[i];
+    }
+
+    memcpy(tasks->data, tmp, tasks->size * sizeof(*tmp));
+    free(tmp);
 }
 
 static void expand_tasks(task_array_t *tasks, uint32_t mask, size_t target_task_count) {
@@ -274,7 +369,7 @@ static void expand_tasks(task_array_t *tasks, uint32_t mask, size_t target_task_
         }
 
         task_t parent = tasks->data[idx];
-        tasks->data[idx] = tasks->data[tasks->size - 1];
+        tasks->data[idx] = tasks->data[tasks->size - 1u];
         --tasks->size;
 
         uint32_t available = task_available(&parent, mask);
@@ -285,7 +380,7 @@ static void expand_tasks(task_array_t *tasks, uint32_t mask, size_t target_task_
                                       .cols = parent.cols | bit,
                                       .diag_left = (parent.diag_left | bit) << 1,
                                       .diag_right = (parent.diag_right | bit) >> 1,
-                                      .row = parent.row + 1,
+                                      .row = parent.row + 1u,
                                       .multiplier = parent.multiplier,
                                   });
         }
@@ -294,13 +389,8 @@ static void expand_tasks(task_array_t *tasks, uint32_t mask, size_t target_task_
     sort_tasks(tasks, mask);
 }
 
-static inline uint64_t solve_task(const task_t *task, uint32_t mask) {
-    uint32_t rows_left = popcount_u32(mask) - task->row;
-    return (uint64_t)task->multiplier * solve_row(task->cols, task->diag_left, task->diag_right, mask, rows_left);
-}
-
-static inline uint32_t select_chunk_size(void) {
-    return 2u;
+static inline uint64_t solve_task(const task_t *task, uint32_t mask, uint32_t n) {
+    return (uint64_t)task->multiplier * solve_row(task->cols, task->diag_left, task->diag_right, mask, n - task->row);
 }
 
 static void *worker_main(void *arg) {
@@ -319,7 +409,7 @@ static void *worker_main(void *arg) {
         }
 
         for (uint32_t i = start; i < end; ++i) {
-            local += solve_task(&ctx->tasks[i], ctx->mask);
+            local += solve_task(&ctx->tasks[i], ctx->mask, ctx->n);
         }
     }
 
@@ -327,21 +417,21 @@ static void *worker_main(void *arg) {
     return NULL;
 }
 
-static uint64_t solve_serial_tasks(const task_t *tasks, size_t task_count, uint32_t mask) {
+static uint64_t solve_serial_tasks(const task_t *tasks, size_t task_count, uint32_t mask, uint32_t n) {
     uint64_t total = 0;
     for (size_t i = 0; i < task_count; ++i) {
-        total += solve_task(&tasks[i], mask);
+        total += solve_task(&tasks[i], mask, n);
     }
     return total;
 }
 
 static uint64_t solve_parallel(const task_t *tasks, size_t task_count, uint32_t mask, int num_threads, int n) {
-    if (task_count == 0) {
-        return 0;
+    if (task_count == 0u) {
+        return 0u;
     }
 
-    if (num_threads <= 1 || task_count == 1 || n <= SERIAL_CUTOFF_N) {
-        return solve_serial_tasks(tasks, task_count, mask);
+    if (num_threads <= 1 || task_count == 1u || n <= NQ_SERIAL_CUTOFF_N) {
+        return solve_serial_tasks(tasks, task_count, mask, (uint32_t)n);
     }
 
     if ((size_t)num_threads > task_count) {
@@ -359,7 +449,6 @@ static uint64_t solve_parallel(const task_t *tasks, size_t task_count, uint32_t 
 
     atomic_uint next_index;
     atomic_init(&next_index, 0u);
-    uint32_t chunk_size = select_chunk_size();
 
     int created = 0;
     for (int i = 0; i < num_threads; ++i) {
@@ -367,7 +456,8 @@ static uint64_t solve_parallel(const task_t *tasks, size_t task_count, uint32_t 
         ctxs[i].task_count = (uint32_t)task_count;
         ctxs[i].mask = mask;
         ctxs[i].next_index = &next_index;
-        ctxs[i].chunk_size = chunk_size;
+        ctxs[i].chunk_size = NQ_CHUNK_SIZE;
+        ctxs[i].n = (uint32_t)n;
 
         if (pthread_create(&threads[i], NULL, worker_main, &ctxs[i]) != 0) {
             fprintf(stderr, "pthread_create failed\n");
@@ -398,14 +488,14 @@ static uint64_t solve_parallel(const task_t *tasks, size_t task_count, uint32_t 
 }
 
 static size_t choose_target_task_count(int n, int num_threads) {
-    if (num_threads <= 1 || n <= SERIAL_CUTOFF_N) {
-        return 0;
+    if (num_threads <= 1 || n <= NQ_SERIAL_CUTOFF_N) {
+        return 0u;
     }
 
-    uint32_t per_thread = (n >= 15) ? BASE_TASKS_PER_THREAD : 64u;
+    uint32_t per_thread = (n >= 15) ? NQ_BASE_TASKS_PER_THREAD : 64u;
     size_t target = (size_t)num_threads * per_thread;
-    if (target < MIN_TASKS) {
-        target = MIN_TASKS;
+    if (target < NQ_MIN_TASKS) {
+        target = NQ_MIN_TASKS;
     }
     return target;
 }
@@ -433,7 +523,7 @@ int main(int argc, char **argv) {
     seed_root_tasks(&tasks, n, mask);
 
     size_t target_task_count = choose_target_task_count(n, num_threads);
-    if (target_task_count != 0) {
+    if (target_task_count != 0u) {
         expand_tasks(&tasks, mask, target_task_count);
     }
 
