@@ -1,4 +1,4 @@
-Name:   Giorgos Papasideris
+Name:   Giorgos Papasideris <br>
 AM:     csd5219
 
 # Assignment 1
