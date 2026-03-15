@@ -67,18 +67,18 @@ The final few rows are handled with specialized logic instead of full generic re
 
 **6. Serial cutoff for small N**<br>
 For smaller board sizes, parallel overhead can dominate the actual search time.
-Therefore, for small N the program uses a serial fast path.<br>
+Therefore, for small N the program uses a serial fast path.
 In this implementation, the cutoff is benchmark-driven and set at N <= 11.
 
 ### Parallelization strategy
 
 **1. Prefix task generation**<br>
-The search tree is not parallelized at every recursive call.<br>
-Instead, the program first generates a set of partial search tasks near the top of the tree.<br>
-Each task contains:<br>
-- current row<br>
-- current column mask<br>
-- current diagonal masks<br>
+The search tree is not parallelized at every recursive call.
+Instead, the program first generates a set of partial search tasks near the top of the tree.
+Each task contains:
+- current row
+- current column mask
+- current diagonal masks
 - subtree multiplier
 
 **2. Dynamic scheduling**<br>
